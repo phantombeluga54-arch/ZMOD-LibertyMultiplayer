@@ -147,6 +147,7 @@ X_STATUS XSocket::Connect(N_XSOCKADDR* name, int name_len) {
   if (!ToNativeIpv4(xbox_address, name_len, native_address)) {
     return X_STATUS_INVALID_PARAMETER;
   }
+  native_address.sin_addr.s_addr = htonl(INADDR_ANY);
   const int ret =
       connect(native_handle_, reinterpret_cast<const sockaddr*>(&native_address),
               sizeof(native_address));
