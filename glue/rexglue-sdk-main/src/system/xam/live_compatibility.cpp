@@ -31,6 +31,7 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <ifaddrs.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/select.h>
@@ -1627,6 +1628,22 @@ bool LanSessionDirectory::Leave(uint64_t session_id, uint64_t xuid) {
   if (!ready() || !xuid) {
     return false;
   }
+  std::optional<SessionRecord> hosted_update;
+  {
+    std::lock_guard lock(mutex_);
+    if (auto hosted = hosted_sessions_.find(session_id); hosted != hosted_sessions_.end()) {
+      if (!RemoveMember(hosted->second, xuid)) {
+        return false;
+      }
+      hosted->second.last_seen = std::chrono::steady_clock::now();
+      hosted_update = hosted->second;
+      search_condition_.notify_all();
+    }
+  }
+  if (hosted_update) {
+    return SendRecord(*hosted_update, kOperationAdvertise);
+}
+
   SessionRecord operation;
   operation.session_id = session_id;
   operation.members.push_back(SessionMember{.xuid = xuid});
@@ -1782,9 +1799,29 @@ bool LanSessionDirectory::OpenSocket() {
     SetError("Invalid LAN multicast address");
     return false;
   }
-  membership.imr_interface.s_addr = htonl(INADDR_ANY);
-  if (setsockopt(static_cast<int>(socket_), IPPROTO_IP, IP_ADD_MEMBERSHIP,
-                 reinterpret_cast<const char*>(&membership), sizeof(membership)) != 0) {
+    membership.imr_interface.s_addr = htonl(INADDR_ANY);
+  bool joined_any =
+      setsockopt(static_cast<int>(socket_), IPPROTO_IP, IP_ADD_MEMBERSHIP,
+                 reinterpret_cast<const char*>(&membership), sizeof(membership)) == 0;
+#if !REX_PLATFORM_WIN32
+  ifaddrs* interfaces = nullptr;
+  if (getifaddrs(&interfaces) == 0) {
+    for (auto* iface = interfaces; iface; iface = iface->ifa_next) {
+      if (!iface->ifa_addr || iface->ifa_addr->sa_family != AF_INET) continue;
+      const auto* addr = reinterpret_cast<const sockaddr_in*>(iface->ifa_addr);
+      if (addr->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) continue;
+      ip_mreq iface_mreq{};
+      iface_mreq.imr_multiaddr = membership.imr_multiaddr;
+      iface_mreq.imr_interface = addr->sin_addr;
+      if (setsockopt(static_cast<int>(socket_), IPPROTO_IP, IP_ADD_MEMBERSHIP,
+                     reinterpret_cast<const char*>(&iface_mreq), sizeof(iface_mreq)) == 0) {
+        joined_any = true;
+      }
+    }
+    freeifaddrs(interfaces);
+  }
+#endif
+  if (!joined_any) {
     SetError("Unable to join LAN multicast group");
     return false;
   }
@@ -1826,12 +1863,34 @@ bool LanSessionDirectory::SendPayload(uint8_t operation, std::span<const uint8_t
   destination.sin_family = AF_INET;
   destination.sin_port = htons(discovery_port_);
   inet_pton(AF_INET, kMulticastAddress, &destination.sin_addr);
-  for (const auto& frame : frames) {
-    if (sendto(static_cast<int>(socket_), reinterpret_cast<const char*>(frame.data()),
-               static_cast<int>(frame.size()), 0, reinterpret_cast<sockaddr*>(&destination),
-               sizeof(destination)) < 0) {
-      SetError("Unable to send LAN session frame");
-      return false;
+    for (const auto& frame : frames) {
+    bool sent_any = false;
+#if !REX_PLATFORM_WIN32
+    ifaddrs* interfaces = nullptr;
+    if (getifaddrs(&interfaces) == 0) {
+      for (auto* iface = interfaces; iface; iface = iface->ifa_next) {
+        if (!iface->ifa_addr || iface->ifa_addr->sa_family != AF_INET) continue;
+        const auto* addr = reinterpret_cast<const sockaddr_in*>(iface->ifa_addr);
+        if (addr->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) continue;
+        in_addr out_if = addr->sin_addr;
+        setsockopt(static_cast<int>(socket_), IPPROTO_IP, IP_MULTICAST_IF,
+                   reinterpret_cast<const char*>(&out_if), sizeof(out_if));
+        if (sendto(static_cast<int>(socket_), reinterpret_cast<const char*>(frame.data()),
+                   static_cast<int>(frame.size()), 0, reinterpret_cast<sockaddr*>(&destination),
+                   sizeof(destination)) >= 0) {
+          sent_any = true;
+        }
+      }
+      freeifaddrs(interfaces);
+    }
+#endif
+    if (!sent_any) {
+      if (sendto(static_cast<int>(socket_), reinterpret_cast<const char*>(frame.data()),
+                 static_cast<int>(frame.size()), 0, reinterpret_cast<sockaddr*>(&destination),
+                 sizeof(destination)) < 0) {
+        SetError("Unable to send LAN session frame");
+        return false;
+      }
     }
   }
   return true;
@@ -2508,6 +2567,30 @@ bool LiveCompatibilityRuntime::LoadOrCreateIdentity(const std::filesystem::path&
 }
 
 uint32_t LiveCompatibilityRuntime::DiscoverLocalIpv4() {
+#if !REX_PLATFORM_WIN32
+  ifaddrs* interfaces = nullptr;
+  if (getifaddrs(&interfaces) == 0) {
+    uint32_t fallback = htonl(INADDR_LOOPBACK);
+    for (auto* iface = interfaces; iface; iface = iface->ifa_next) {
+      if (!iface->ifa_addr || iface->ifa_addr->sa_family != AF_INET) continue;
+      const auto* ipv4 = reinterpret_cast<const sockaddr_in*>(iface->ifa_addr);
+      const uint32_t addr = ipv4->sin_addr.s_addr;
+      if (addr == htonl(INADDR_LOOPBACK)) continue;
+      if (iface->ifa_name && std::strncmp(iface->ifa_name, "tun", 3) == 0) {
+        freeifaddrs(interfaces);
+        return addr;
+      }
+      if (fallback == htonl(INADDR_LOOPBACK)) {
+        fallback = addr;
+      }
+    }
+    freeifaddrs(interfaces);
+    if (fallback != htonl(INADDR_LOOPBACK)) {
+      return fallback;
+    }
+  }
+#endif
+
   char hostname[256]{};
   if (gethostname(hostname, sizeof(hostname)) != 0) {
     return htonl(INADDR_LOOPBACK);
