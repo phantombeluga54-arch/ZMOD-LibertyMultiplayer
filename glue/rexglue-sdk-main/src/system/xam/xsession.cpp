@@ -39,6 +39,8 @@ namespace {
 constexpr uint32_t kSessionFlagHost = 0x00000001;
 constexpr uint32_t kMemberFlagPrivate = 0x00000001;
 constexpr uint32_t kNoUserIndex = 0xFFFFFFFF;
+constexpr uint32_t kGta4NetworkPreferencesReadyAddress = 0x830FB0E5;
+constexpr uint32_t kGta4NetworkPreferencesAddress = 0x8310CF28;
 // GTA IV's generated XSessionMigrate caller passes 0xFE when this machine is
 // following a newly elected host. This is title-specific and must not replace
 // the normal UINT32_MAX no-user value in other XSession structures.
@@ -96,6 +98,80 @@ TitleIdentity GetTitleIdentity(KernelState* kernel_state) {
     identity.title_version = execution_info->version_value;
   }
   return identity;
+}
+
+bool IsGta4FreeModeActive(KernelState* kernel_state) {
+  if (!kernel_state || kernel_state->title_id() != detail::kGta4FreeModeTitleId) {
+    return false;
+  }
+  auto* memory = kernel_state->memory();
+  if (!memory) return false;
+  const auto* preferences_ready =
+      memory->TranslateVirtual<const uint8_t*>(kGta4NetworkPreferencesReadyAddress);
+  const auto* game_mode =
+      memory->TranslateVirtual<const rex::be<uint32_t>*>(kGta4NetworkPreferencesAddress);
+  return *preferences_ready != 0 && *game_mode == detail::kGta4FreeModeValue;
+}
+
+X_RESULT TryJoinPublicFreeModeSession(KernelState* kernel_state,
+                                      LiveCompatibilityRuntime* live,
+                                      const TitleIdentity& title,
+                                      SessionRecord& record, bool& host) {
+  auto* directory = live ? live->session_directory() : nullptr;
+  if (!kernel_state || !live || !directory) return X_ERROR_NOT_LOGGED_ON;
+  auto sessions = directory->Search(
+      title.title_id, title.media_id, title.title_version, record.protocol_version, 0,
+      record.contexts, record.properties, kMaximumSearchResults);
+  std::ranges::sort(sessions, [](const SessionRecord& left, const SessionRecord& right) {
+    const uint32_t left_filled =
+        left.max_public_slots >= left.open_public_slots
+            ? left.max_public_slots - left.open_public_slots
+            : 0;
+    const uint32_t right_filled =
+        right.max_public_slots >= right.open_public_slots
+            ? right.max_public_slots - right.open_public_slots
+            : 0;
+    if (left_filled != right_filled) return left_filled > right_filled;
+    return left.session_id < right.session_id;
+  });
+
+  for (const SessionRecord& candidate : sessions) {
+    if (!detail::IsPublicFreeModeJoinCandidate(candidate, live->identity().xuid)) {
+      continue;
+    }
+    if (!detail::HasUsableSessionJoinDescriptor(candidate) ||
+        (live->config().backend == LiveBackend::kCommunity &&
+         candidate.host_peer_id.empty())) {
+      continue;
+    }
+    SessionMember member{.xuid = live->identity().xuid,
+                         .private_slot = false,
+                         .machine_id = live->identity().machine_id,
+                         .virtual_ipv4 = live->local_ipv4(),
+                         .online_port = live->online_port() ? live->online_port()
+                                                           : kDefaultGamePort};
+    if (!directory->Join(candidate.session_id, member)) continue;
+
+    auto joined = directory->Get(candidate.session_id);
+    if (!joined ||
+        std::ranges::find(joined->members, live->identity().xuid,
+                         &SessionMember::xuid) == joined->members.end()) {
+      if (!directory->Leave(candidate.session_id, live->identity().xuid)) {
+        REXSYS_ERROR(
+            "Failed to roll back unverified Free Mode join for session {:016X}",
+            candidate.session_id);
+        return X_ERROR_FUNCTION_FAILED;
+      }
+      continue;
+    }
+
+    record = std::move(*joined);
+    host = false;
+    REXSYS_INFO("Joined public Free Mode session {:016X} with {} open public slots",
+                record.session_id, record.open_public_slots);
+    return X_ERROR_SUCCESS;
+  }
+  return X_ERROR_SUCCESS;
 }
 
 bool RemoveMemberFromRecord(SessionRecord& record, uint64_t xuid) {
@@ -303,6 +379,19 @@ X_RESULT WriteSearchResults(KernelState* kernel_state, uint32_t results_ptr,
 }
 
 }  // namespace
+
+bool detail::IsPublicFreeModeJoinCandidate(const SessionRecord& session,
+                                          uint64_t local_xuid) {
+  const uint64_t total_slots =
+      static_cast<uint64_t>(session.max_public_slots) + session.max_private_slots;
+  return session.session_id && session.host_xuid && session.host_xuid != local_xuid &&
+         (session.flags & detail::kSessionFlagUsesMatchmaking) != 0 &&
+         (session.flags & detail::kSessionFlagUsesArbitration) == 0 &&
+         (session.flags & detail::kSessionFlagJoinInProgressDisabled) == 0 &&
+         total_slots == kMaximumSessionMembers &&
+         session.lifecycle_state == SessionLifecycleState::kInGame &&
+         session.open_public_slots > 0;
+}
 
 namespace detail {
 
@@ -702,6 +791,11 @@ X_RESULT XSession::Create(const XGI_SESSION_CREATE& request) {
   record_.title_version = title.title_version;
   record_.protocol_version = live->config().session_protocol_version;
   record_.flags = request.flags;
+  const bool free_mode = IsGta4FreeModeActive(kernel_state_);
+  if (free_mode) {
+    record_.flags = detail::PublicFreeModeSessionFlags(
+        title.title_id, detail::kGta4FreeModeValue, record_.flags);
+  }
   record_.max_public_slots = request.public_slots;
   record_.max_private_slots = request.private_slots;
   record_.open_public_slots = request.public_slots;
@@ -710,19 +804,26 @@ X_RESULT XSession::Create(const XGI_SESSION_CREATE& request) {
   record_.properties = live->user_properties();
 
   if (host_) {
-    record_.session_id = live->GenerateSessionId();
-    record_.nonce = live->GenerateNonce();
-    live->GenerateExchangeKey(record_.exchange_key);
-    record_.host_xuid = live->identity().xuid;
-    record_.host_machine_id = live->identity().machine_id;
-    record_.host_ipv4 = live->local_ipv4();
-    record_.host_port = live->online_port() ? live->online_port() : kDefaultGamePort;
-    record_.host_ethernet_address = live->identity().ethernet_address;
-    if (!live->session_directory()->Create(record_)) {
-      return X_ERROR_FUNCTION_FAILED;
+    if (free_mode) {
+      const X_RESULT join_result =
+          TryJoinPublicFreeModeSession(kernel_state_, live, title, record_, host_);
+      if (join_result != X_ERROR_SUCCESS) return join_result;
     }
-    if (auto authoritative = live->session_directory()->Get(record_.session_id)) {
-      record_ = std::move(*authoritative);
+    if (host_) {
+      record_.session_id = live->GenerateSessionId();
+      record_.nonce = live->GenerateNonce();
+      live->GenerateExchangeKey(record_.exchange_key);
+      record_.host_xuid = live->identity().xuid;
+      record_.host_machine_id = live->identity().machine_id;
+      record_.host_ipv4 = live->local_ipv4();
+      record_.host_port = live->online_port() ? live->online_port() : kDefaultGamePort;
+      record_.host_ethernet_address = live->identity().ethernet_address;
+      if (!live->session_directory()->Create(record_)) {
+        return X_ERROR_FUNCTION_FAILED;
+      }
+      if (auto authoritative = live->session_directory()->Get(record_.session_id)) {
+        record_ = std::move(*authoritative);
+      }
     }
   } else {
     const uint64_t requested_id = XnkidToUint64(session_info->session_id);
@@ -741,7 +842,8 @@ X_RESULT XSession::Create(const XGI_SESSION_CREATE& request) {
   live->RegisterRoute(record_.host_ipv4, record_);
   live->SetActiveSession(record_.session_id);
   (void)live->ConfigureVoiceSession(record_.session_id,
-                                    VoiceSessionTransition::kNewSession);
+                                    host_ ? VoiceSessionTransition::kNewSession
+                                          : VoiceSessionTransition::kMembershipChanged);
   created_ = true;
   RefreshLocalDetails();
   REXSYS_INFO("Created {} session {:016X} with {} public and {} private slots",

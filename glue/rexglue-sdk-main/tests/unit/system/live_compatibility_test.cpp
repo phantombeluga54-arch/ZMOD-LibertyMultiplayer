@@ -952,6 +952,46 @@ TEST_CASE("session lifecycle supports modify migrate and delete", "[live][sessio
   CHECK_FALSE(directory.Delete(new_id));
 }
 
+TEST_CASE("GTA IV Free Mode creates public join-in-progress sessions",
+          "[live][session][party]") {
+  using namespace rex::system::xam::detail;
+
+  const uint32_t host_and_no_join = 0x1 | kSessionFlagJoinInProgressDisabled;
+  CHECK(PublicFreeModeSessionFlags(kGta4FreeModeTitleId, kGta4FreeModeValue,
+                                   host_and_no_join) ==
+        (0x1 | kSessionFlagUsesMatchmaking));
+  CHECK(PublicFreeModeSessionFlags(0x12345678, kGta4FreeModeValue,
+                                   host_and_no_join) == host_and_no_join);
+  CHECK(PublicFreeModeSessionFlags(kGta4FreeModeTitleId, 0x20,
+                                   host_and_no_join) == host_and_no_join);
+  CHECK(PublicFreeModeSessionFlags(
+            kGta4FreeModeTitleId, kGta4FreeModeValue,
+            host_and_no_join | kSessionFlagUsesArbitration) ==
+        (host_and_no_join | kSessionFlagUsesArbitration));
+
+  auto session = MakeSession(0xAE00000000000005ULL);
+  session.host_xuid = 44;
+  session.flags = kSessionFlagUsesMatchmaking;
+  session.lifecycle_state = SessionLifecycleState::kInGame;
+  session.max_public_slots = 60;
+  session.max_private_slots = 4;
+  session.open_public_slots = 3;
+  CHECK(IsPublicFreeModeJoinCandidate(session, 55));
+  CHECK_FALSE(IsPublicFreeModeJoinCandidate(session, session.host_xuid));
+
+  session.flags |= kSessionFlagJoinInProgressDisabled;
+  CHECK_FALSE(IsPublicFreeModeJoinCandidate(session, 55));
+  session.flags = kSessionFlagUsesMatchmaking;
+  session.open_public_slots = 0;
+  CHECK_FALSE(IsPublicFreeModeJoinCandidate(session, 55));
+  session.open_public_slots = 3;
+  session.lifecycle_state = SessionLifecycleState::kLobby;
+  CHECK_FALSE(IsPublicFreeModeJoinCandidate(session, 55));
+  session.lifecycle_state = SessionLifecycleState::kInGame;
+  session.max_public_slots = 59;
+  CHECK_FALSE(IsPublicFreeModeJoinCandidate(session, 55));
+}
+
 #if !REX_PLATFORM_WIN32
 TEST_CASE("LAN directory synchronizes authoritative session mutations", "[live][lan]") {
   const uint16_t discovery_port = ReserveUdpPort();

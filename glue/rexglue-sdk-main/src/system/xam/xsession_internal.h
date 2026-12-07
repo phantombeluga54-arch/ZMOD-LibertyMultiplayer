@@ -19,6 +19,23 @@ class Memory;
 
 namespace rex::system::xam::detail {
 
+inline constexpr uint32_t kGta4FreeModeTitleId = 0x545407F2;
+inline constexpr uint32_t kGta4FreeModeValue = 0x10;
+inline constexpr uint32_t kSessionFlagUsesArbitration = 0x10;
+inline constexpr uint32_t kSessionFlagUsesMatchmaking = 0x8;
+inline constexpr uint32_t kSessionFlagJoinInProgressDisabled = 0x400;
+
+constexpr uint32_t PublicFreeModeSessionFlags(uint32_t title_id, uint32_t game_mode,
+                                              uint32_t flags) {
+  if (title_id != kGta4FreeModeTitleId || game_mode != kGta4FreeModeValue ||
+      (flags & kSessionFlagUsesArbitration)) {
+    return flags;
+  }
+  return (flags | kSessionFlagUsesMatchmaking) & ~kSessionFlagJoinInProgressDisabled;
+}
+
+bool IsPublicFreeModeJoinCandidate(const SessionRecord& session, uint64_t local_xuid);
+
 // Implements the pointer-to-size XSessionGetDetails ABI. A header-sized buffer
 // is valid and receives as many complete member records as fit. The size value
 // is always updated to the size required for the complete roster.
