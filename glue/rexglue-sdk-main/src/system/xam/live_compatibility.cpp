@@ -12,6 +12,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <deque>
 #include <fstream>
 #include <limits>
@@ -1893,6 +1894,31 @@ bool LanSessionDirectory::SendPayload(uint8_t operation, std::span<const uint8_t
       }
     }
   }
+#if !REX_PLATFORM_WIN32
+  std::ifstream peer_file("/sdcard/Android/data/com.libertyrecomp/files/lan_peer.txt");
+  if (!peer_file.is_open()) {
+    peer_file.open("lan_peer.txt");
+  }
+  std::string peer_ip;
+  while (std::getline(peer_file, peer_ip)) {
+    while (!peer_ip.empty() &&
+           (peer_ip.back() == '\r' || peer_ip.back() == '\n' || peer_ip.back() == ' ')) {
+      peer_ip.pop_back();
+    }
+    if (peer_ip.empty() || peer_ip[0] == '#') continue;
+    sockaddr_in unicast_dest{};
+    unicast_dest.sin_family = AF_INET;
+    unicast_dest.sin_port = htons(discovery_port_);
+    if (inet_pton(AF_INET, peer_ip.c_str(), &unicast_dest.sin_addr) == 1) {
+      for (const auto& frame : frames) {
+        sendto(static_cast<int>(socket_), reinterpret_cast<const char*>(frame.data()),
+               static_cast<int>(frame.size()), 0,
+               reinterpret_cast<sockaddr*>(&unicast_dest), sizeof(unicast_dest));
+      }
+    }
+  }
+#endif
+
   return true;
 }
 
