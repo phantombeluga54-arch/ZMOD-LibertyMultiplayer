@@ -25,6 +25,11 @@ inline constexpr uint32_t kSessionFlagUsesArbitration = 0x10;
 inline constexpr uint32_t kSessionFlagUsesMatchmaking = 0x8;
 inline constexpr uint32_t kSessionFlagJoinInProgressDisabled = 0x400;
 
+inline bool IsSoloHostSession(const SessionRecord& session, uint64_t local_xuid) {
+  return local_xuid && session.host_xuid == local_xuid && session.members.size() == 1 &&
+         session.members.front().xuid == local_xuid;
+}
+
 constexpr uint32_t PublicFreeModeSessionFlags(uint32_t title_id, uint32_t game_mode,
                                               uint32_t flags) {
   if (title_id != kGta4FreeModeTitleId || game_mode != kGta4FreeModeValue ||

@@ -992,6 +992,23 @@ TEST_CASE("GTA IV Free Mode creates public join-in-progress sessions",
   CHECK_FALSE(IsPublicFreeModeJoinCandidate(session, 55));
 }
 
+TEST_CASE("solo start fallback is restricted to the local host",
+          "[live][session][start][solo]") {
+  using rex::system::xam::detail::IsSoloHostSession;
+
+  auto session = MakeSession(0xAE00000000000006ULL);
+  session.host_xuid = 44;
+  CHECK_FALSE(IsSoloHostSession(session, 44));
+
+  session.members.push_back(MakeMember(44, false));
+
+  CHECK(IsSoloHostSession(session, 44));
+  CHECK_FALSE(IsSoloHostSession(session, 55));
+
+  session.members.push_back(MakeMember(55, false));
+  CHECK_FALSE(IsSoloHostSession(session, 44));
+}
+
 #if !REX_PLATFORM_WIN32
 TEST_CASE("LAN directory synchronizes authoritative session mutations", "[live][lan]") {
   const uint16_t discovery_port = ReserveUdpPort();

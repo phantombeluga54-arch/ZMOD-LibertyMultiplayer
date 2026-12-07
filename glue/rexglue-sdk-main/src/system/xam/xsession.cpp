@@ -1157,20 +1157,36 @@ X_RESULT XSession::Start(const XGI_SESSION_STATE& request) {
   if (!created_) {
     return X_ERROR_FUNCTION_FAILED;
   }
-  if (!SyncRecordFromDirectory()) {
+  auto* live = kernel_state_->live_compatibility();
+  const bool directory_synced = SyncRecordFromDirectory();
+  const bool solo_host =
+      host_ && live && detail::IsSoloHostSession(record_, live->identity().xuid);
+  if (!directory_synced && !solo_host) {
     return X_ERROR_NOT_FOUND;
   }
+  if (!directory_synced) {
+    REXSYS_WARN(
+        "gta4-session-op operation=start role=host local=1 remote=0 members=1 "
+        "session={:016X} result=local-solo-fallback directory=unavailable",
+        record_.session_id);
+  }
+
   SessionRecord updated = record_;
   updated.lifecycle_state = SessionLifecycleState::kInGame;
-  auto* live = kernel_state_->live_compatibility();
-  if (host_ &&
-      (!live || !live->session_directory() || !live->session_directory()->Modify(updated))) {
-    return X_ERROR_FUNCTION_FAILED;
+  auto* directory = live ? live->session_directory() : nullptr;
+  if (host_ && (!directory || !directory->Modify(updated))) {
+    if (!solo_host) {
+      return X_ERROR_FUNCTION_FAILED;
+    }
+    REXSYS_WARN(
+        "gta4-session-op operation=start role=host local=1 remote=0 members=1 "
+        "session={:016X} result=local-solo-fallback directory=update-failed",
+        record_.session_id);
   }
   record_ = std::move(updated);
   RefreshLocalDetails();
-  REXSYS_INFO("Modified session {:016X} to {} public and {} private slots", record_.session_id,
-              record_.max_public_slots, record_.max_private_slots);
+  REXSYS_INFO("gta4-session-op operation=start role={} members={} session={:016X} result=0",
+              host_ ? "host" : "peer", record_.members.size(), record_.session_id);
   return X_ERROR_SUCCESS;
 }
 
