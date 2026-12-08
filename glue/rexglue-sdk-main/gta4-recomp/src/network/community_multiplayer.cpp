@@ -3908,6 +3908,15 @@ class CommunityPeerTransport final : public IPeerDatagramTransport, public Sessi
           ++iterator;
         }
       }
+      send_failure_logged_sessions_.erase(session_id);
+      for (auto iterator = poll_failure_logged_routes_.begin();
+           iterator != poll_failure_logged_routes_.end();) {
+        if (iterator->second == session_id) {
+          iterator = poll_failure_logged_routes_.erase(iterator);
+        } else {
+          ++iterator;
+        }
+      }
     }
     for (const auto& route : removed) Unregister(route);
   }
@@ -3989,12 +3998,30 @@ class CommunityPeerTransport final : public IPeerDatagramTransport, public Sessi
   bool Register(uint64_t session_id, uint16_t port, uint32_t requested_ipv4) {
     const json body = {{"session_id", Hex64(session_id)}, {"local_port", port}};
     const HttpResponse response = state_->Request("POST", "/api/v2/relay/routes", &body, true);
-    if (response.status != 200) return false;
+    if (response.status != 200) {
+      REXLOG_WARN(
+          "community-relay-op operation=register session={:016X} port={} "
+          "status={} error={}",
+          session_id, port, response.status, ServerErrorCode(response));
+      return false;
+    }
     try {
       const json route = json::parse(response.body);
       const auto assigned = ParseIpv4(route.at("virtual_ipv4").get<std::string>());
-      if (!assigned) return false;
-      if (requested_ipv4 && requested_ipv4 != *assigned) return false;
+      if (!assigned) {
+        REXLOG_WARN(
+            "community-relay-op operation=register session={:016X} port={} "
+            "status=200 error=invalid_virtual_address",
+            session_id, port);
+        return false;
+      }
+      if (requested_ipv4 && requested_ipv4 != *assigned) {
+        REXLOG_WARN(
+            "community-relay-op operation=register session={:016X} port={} "
+            "status=200 error=virtual_address_mismatch",
+            session_id, port);
+        return false;
+      }
       {
         std::lock_guard lock(mutex_);
         routes_[port] = {.session_id = session_id,
@@ -4005,6 +4032,10 @@ class CommunityPeerTransport final : public IPeerDatagramTransport, public Sessi
       condition_.notify_all();
       return true;
     } catch (...) {
+      REXLOG_WARN(
+          "community-relay-op operation=register session={:016X} port={} "
+          "status=200 error=invalid_response",
+          session_id, port);
       return false;
     }
   }
@@ -4051,6 +4082,7 @@ class CommunityPeerTransport final : public IPeerDatagramTransport, public Sessi
   void SendWorkerMain() {
     for (;;) {
       json datagrams = json::array();
+      std::unordered_set<uint64_t> batch_sessions;
       {
         std::unique_lock lock(mutex_);
         outbound_condition_.wait(lock, [&] { return stopping_ || !outbound_.empty(); });
@@ -4068,6 +4100,7 @@ class CommunityPeerTransport final : public IPeerDatagramTransport, public Sessi
             break;
           }
           encoded_bytes += next.encoded_payload_bytes;
+          batch_sessions.insert(next.session_id);
           outbound_encoded_bytes_ -= next.encoded_payload_bytes;
           datagrams.push_back(std::move(outbound_.front().wire));
           outbound_.pop_front();
@@ -4076,7 +4109,51 @@ class CommunityPeerTransport final : public IPeerDatagramTransport, public Sessi
 
       if (datagrams.empty()) continue;
       const json batch = {{"datagrams", std::move(datagrams)}};
-      state_->Request("POST", "/api/v2/relay/datagrams", &batch, true);
+      const HttpResponse response =
+          state_->Request("POST", "/api/v2/relay/datagrams", &batch, true);
+      if (response.status == 204) {
+        std::lock_guard lock(mutex_);
+        for (const uint64_t session_id : batch_sessions) {
+          send_failure_logged_sessions_.erase(session_id);
+        }
+        continue;
+      }
+
+      std::vector<uint64_t> newly_failed_sessions;
+      {
+        std::lock_guard lock(mutex_);
+        for (const uint64_t session_id : batch_sessions) {
+          if (send_failure_logged_sessions_.insert(session_id).second) {
+            newly_failed_sessions.push_back(session_id);
+          }
+        }
+      }
+      for (const uint64_t session_id : newly_failed_sessions) {
+        REXLOG_WARN(
+            "community-relay-op operation=send session={:016X} status={} error={}",
+            session_id, response.status, ServerErrorCode(response));
+      }
+    }
+  }
+
+  void WarnPollFailure(uint16_t port, uint64_t session_id, int status,
+                       std::string_view error) {
+    bool should_log = false;
+    {
+      std::lock_guard lock(mutex_);
+      const auto route = routes_.find(port);
+      if (route != routes_.end() && route->second.session_id == session_id) {
+        const auto [logged, inserted] =
+            poll_failure_logged_routes_.try_emplace(port, session_id);
+        should_log = inserted || logged->second != session_id;
+        logged->second = session_id;
+      }
+    }
+    if (should_log) {
+      REXLOG_WARN(
+          "community-relay-op operation=poll session={:016X} port={} "
+          "status={} error={}",
+          session_id, port, status, error);
     }
   }
 
@@ -4087,11 +4164,15 @@ class CommunityPeerTransport final : public IPeerDatagramTransport, public Sessi
                              "&wait_ms=" + std::to_string(kRelayLongPollMilliseconds);
     const HttpResponse response =
         state_->Request("GET", path, nullptr, true, {}, kRelayPollTimeoutMilliseconds);
-    if (response.status != 200) return;
+    if (response.status != 200) {
+      WarnPollFailure(port, session_id, response.status, ServerErrorCode(response));
+      return;
+    }
     try {
       const json decoded = json::parse(response.body);
       if (!decoded.contains("datagrams") || !decoded["datagrams"].is_array() ||
           decoded["datagrams"].size() > 64) {
+        WarnPollFailure(port, session_id, response.status, "invalid_response");
         return;
       }
       std::deque<PeerDatagram> received;
@@ -4104,10 +4185,11 @@ class CommunityPeerTransport final : public IPeerDatagramTransport, public Sessi
         received.push_back(
             {.source_ipv4 = *source, .source_port = source_port, .payload = std::move(*payload)});
       }
-      if (received.empty()) return;
       std::lock_guard lock(mutex_);
       const auto current_route = routes_.find(port);
       if (current_route == routes_.end() || current_route->second.session_id != session_id) return;
+      poll_failure_logged_routes_.erase(port);
+      if (received.empty()) return;
       auto& queue = pending_[port];
       while (!received.empty()) {
         if (queue.size() == kMaximumPendingDatagramsPerPort) queue.pop_front();
@@ -4115,6 +4197,7 @@ class CommunityPeerTransport final : public IPeerDatagramTransport, public Sessi
         received.pop_front();
       }
     } catch (...) {
+      WarnPollFailure(port, session_id, response.status, "invalid_response");
     }
   }
 
@@ -4128,6 +4211,8 @@ class CommunityPeerTransport final : public IPeerDatagramTransport, public Sessi
   std::unordered_map<uint32_t, uint64_t> remote_sessions_;
   std::unordered_map<uint16_t, std::deque<PeerDatagram>> pending_;
   std::deque<OutboundRelayDatagram> outbound_;
+  std::unordered_set<uint64_t> send_failure_logged_sessions_;
+  std::unordered_map<uint16_t, uint64_t> poll_failure_logged_routes_;
   size_t outbound_encoded_bytes_ = 0;
   std::thread worker_;
   std::thread send_worker_;

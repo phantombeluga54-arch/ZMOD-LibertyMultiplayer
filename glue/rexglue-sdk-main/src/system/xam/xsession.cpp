@@ -159,7 +159,7 @@ X_RESULT TryJoinPublicFreeModeSession(KernelState* kernel_state,
           candidate.exchange_key, [](uint8_t byte) { return byte != 0; });
       const bool has_ethernet_address = std::ranges::any_of(
           candidate.host_ethernet_address, [](uint8_t byte) { return byte != 0; });
-      REXSYS_INFO(
+      REXSYS_WARN(
           "Skipping Free Mode session {:016X}: descriptor={} nonce={} "
           "host_machine={} host_ipv4={} host_port={} exchange_key={} "
           "ethernet={} peer_id={}",
@@ -176,7 +176,7 @@ X_RESULT TryJoinPublicFreeModeSession(KernelState* kernel_state,
                          .online_port = live->online_port() ? live->online_port()
                                                            : kDefaultGamePort};
     if (!directory->Join(candidate.session_id, member)) {
-      REXSYS_INFO("Free Mode join request failed for session {:016X}",
+      REXSYS_WARN("Free Mode join request failed for session {:016X}",
                   candidate.session_id);
       continue;
     }
