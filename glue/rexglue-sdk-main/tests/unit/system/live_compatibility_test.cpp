@@ -973,9 +973,9 @@ TEST_CASE("GTA IV Free Mode creates public join-in-progress sessions",
   session.host_xuid = 44;
   session.flags = kSessionFlagUsesMatchmaking;
   session.lifecycle_state = SessionLifecycleState::kInGame;
-  session.max_public_slots = 60;
-  session.max_private_slots = 4;
-  session.open_public_slots = 3;
+  session.max_public_slots = 16;
+  session.max_private_slots = 0;
+  session.open_public_slots = 15;
   CHECK(IsPublicFreeModeJoinCandidate(session, 55));
   CHECK_FALSE(IsPublicFreeModeJoinCandidate(session, session.host_xuid));
 
@@ -986,9 +986,14 @@ TEST_CASE("GTA IV Free Mode creates public join-in-progress sessions",
   CHECK_FALSE(IsPublicFreeModeJoinCandidate(session, 55));
   session.open_public_slots = 3;
   session.lifecycle_state = SessionLifecycleState::kLobby;
+  CHECK(IsPublicFreeModeJoinCandidate(session, 55));
+  session.lifecycle_state = SessionLifecycleState::kRegistration;
+  CHECK_FALSE(IsPublicFreeModeJoinCandidate(session, 55));
+  session.lifecycle_state = SessionLifecycleState::kReporting;
   CHECK_FALSE(IsPublicFreeModeJoinCandidate(session, 55));
   session.lifecycle_state = SessionLifecycleState::kInGame;
-  session.max_public_slots = 59;
+  session.max_public_slots = kMaximumSessionMembers;
+  session.max_private_slots = 1;
   CHECK_FALSE(IsPublicFreeModeJoinCandidate(session, 55));
 }
 

@@ -388,8 +388,9 @@ bool detail::IsPublicFreeModeJoinCandidate(const SessionRecord& session,
          (session.flags & detail::kSessionFlagUsesMatchmaking) != 0 &&
          (session.flags & detail::kSessionFlagUsesArbitration) == 0 &&
          (session.flags & detail::kSessionFlagJoinInProgressDisabled) == 0 &&
-         total_slots == kMaximumSessionMembers &&
-         session.lifecycle_state == SessionLifecycleState::kInGame &&
+         total_slots > 0 && total_slots <= kMaximumSessionMembers &&
+         (session.lifecycle_state == SessionLifecycleState::kLobby ||
+          session.lifecycle_state == SessionLifecycleState::kInGame) &&
          session.open_public_slots > 0;
 }
 
