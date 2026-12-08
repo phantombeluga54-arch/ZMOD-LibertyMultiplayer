@@ -119,9 +119,10 @@ X_RESULT TryJoinPublicFreeModeSession(KernelState* kernel_state,
                                       SessionRecord& record, bool& host) {
   auto* directory = live ? live->session_directory() : nullptr;
   if (!kernel_state || !live || !directory) return X_ERROR_NOT_LOGGED_ON;
-  auto sessions = directory->Search(
-      title.title_id, title.media_id, title.title_version, record.protocol_version, 0,
-      record.contexts, record.properties, kMaximumSearchResults);
+  auto sessions = detail::SearchPublicFreeModeJoinCandidates(
+      *directory, title.title_id, title.media_id, title.title_version,
+      record.protocol_version, 0, record.contexts, record.properties,
+      kMaximumSearchResults);
   std::ranges::sort(sessions, [](const SessionRecord& left, const SessionRecord& right) {
     const uint32_t left_filled =
         left.max_public_slots >= left.open_public_slots
@@ -136,12 +137,36 @@ X_RESULT TryJoinPublicFreeModeSession(KernelState* kernel_state,
   });
 
   for (const SessionRecord& candidate : sessions) {
-    if (!detail::IsPublicFreeModeJoinCandidate(candidate, live->identity().xuid)) {
+    const bool public_candidate =
+        detail::IsPublicFreeModeJoinCandidate(candidate, live->identity().xuid);
+    if (!public_candidate) {
+      REXSYS_INFO(
+          "Skipping Free Mode session {:016X}: flags={:08X} lifecycle={} "
+          "open_public_slots={} total_slots={} host_is_local={}",
+          candidate.session_id, candidate.flags,
+          static_cast<uint32_t>(candidate.lifecycle_state),
+          candidate.open_public_slots,
+          candidate.max_public_slots + candidate.max_private_slots,
+          candidate.host_xuid == live->identity().xuid);
       continue;
     }
-    if (!detail::HasUsableSessionJoinDescriptor(candidate) ||
-        (live->config().backend == LiveBackend::kCommunity &&
-         candidate.host_peer_id.empty())) {
+    const bool usable_descriptor = detail::HasUsableSessionJoinDescriptor(candidate);
+    const bool has_community_peer_id =
+        live->config().backend != LiveBackend::kCommunity ||
+        !candidate.host_peer_id.empty();
+    if (!usable_descriptor || !has_community_peer_id) {
+      const bool has_exchange_key = std::ranges::any_of(
+          candidate.exchange_key, [](uint8_t byte) { return byte != 0; });
+      const bool has_ethernet_address = std::ranges::any_of(
+          candidate.host_ethernet_address, [](uint8_t byte) { return byte != 0; });
+      REXSYS_INFO(
+          "Skipping Free Mode session {:016X}: descriptor={} nonce={} "
+          "host_machine={} host_ipv4={} host_port={} exchange_key={} "
+          "ethernet={} peer_id={}",
+          candidate.session_id, usable_descriptor, candidate.nonce != 0,
+          candidate.host_machine_id != 0, candidate.host_ipv4 != 0,
+          candidate.host_port != 0, has_exchange_key, has_ethernet_address,
+          !candidate.host_peer_id.empty());
       continue;
     }
     SessionMember member{.xuid = live->identity().xuid,
@@ -150,7 +175,11 @@ X_RESULT TryJoinPublicFreeModeSession(KernelState* kernel_state,
                          .virtual_ipv4 = live->local_ipv4(),
                          .online_port = live->online_port() ? live->online_port()
                                                            : kDefaultGamePort};
-    if (!directory->Join(candidate.session_id, member)) continue;
+    if (!directory->Join(candidate.session_id, member)) {
+      REXSYS_INFO("Free Mode join request failed for session {:016X}",
+                  candidate.session_id);
+      continue;
+    }
 
     auto joined = directory->Get(candidate.session_id);
     if (!joined ||
@@ -392,6 +421,26 @@ bool detail::IsPublicFreeModeJoinCandidate(const SessionRecord& session,
          (session.lifecycle_state == SessionLifecycleState::kLobby ||
           session.lifecycle_state == SessionLifecycleState::kInGame) &&
          session.open_public_slots > 0;
+}
+
+std::vector<SessionRecord> detail::SearchPublicFreeModeJoinCandidates(
+    ISessionDirectory& directory, uint32_t title_id, uint32_t media_id,
+    uint32_t title_version, uint32_t protocol_version, uint32_t procedure_index,
+    std::span<const SessionContext> contexts,
+    std::span<const SessionProperty> properties, uint32_t maximum_results) {
+  auto sessions = directory.Search(title_id, media_id, title_version,
+                                   protocol_version, procedure_index, contexts,
+                                   properties, maximum_results);
+  if (!sessions.empty() || (contexts.empty() && properties.empty())) {
+    return sessions;
+  }
+
+  REXSYS_INFO(
+      "Free Mode filtered search found no sessions; retrying without user "
+      "context/property filters");
+  return directory.Search(title_id, media_id, title_version,
+                          protocol_version, procedure_index, {}, {},
+                          maximum_results);
 }
 
 namespace detail {

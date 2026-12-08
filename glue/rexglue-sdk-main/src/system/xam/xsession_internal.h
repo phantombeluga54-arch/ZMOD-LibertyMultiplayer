@@ -40,6 +40,11 @@ constexpr uint32_t PublicFreeModeSessionFlags(uint32_t title_id, uint32_t game_m
 }
 
 bool IsPublicFreeModeJoinCandidate(const SessionRecord& session, uint64_t local_xuid);
+std::vector<SessionRecord> SearchPublicFreeModeJoinCandidates(
+    ISessionDirectory& directory, uint32_t title_id, uint32_t media_id,
+    uint32_t title_version, uint32_t protocol_version, uint32_t procedure_index,
+    std::span<const SessionContext> contexts, std::span<const SessionProperty> properties,
+    uint32_t maximum_results);
 
 // Implements the pointer-to-size XSessionGetDetails ABI. A header-sized buffer
 // is valid and receives as many complete member records as fit. The size value

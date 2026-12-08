@@ -997,6 +997,25 @@ TEST_CASE("GTA IV Free Mode creates public join-in-progress sessions",
   CHECK_FALSE(IsPublicFreeModeJoinCandidate(session, 55));
 }
 
+TEST_CASE("Free Mode join search retries without local attributes when unmatched",
+          "[live][session][matchmaking][gta4]") {
+  InMemorySessionDirectory directory;
+  const auto session = MakeSession(0xAE00000000000007ULL);
+  REQUIRE(directory.Create(session));
+
+  const std::array mismatched_contexts = {
+      SessionContext{.id = 0x99, .value = 0x99}};
+  const std::array mismatched_properties = {
+      SessionProperty{.id = 0x99, .value = {0x99}}};
+  const auto matches = live_detail::SearchPublicFreeModeJoinCandidates(
+      directory, session.title_id, session.media_id, session.title_version,
+      session.protocol_version, 0, mismatched_contexts, mismatched_properties,
+      8);
+
+  REQUIRE(matches.size() == 1);
+  CHECK(matches.front().session_id == session.session_id);
+}
+
 TEST_CASE("solo start fallback is restricted to the local host",
           "[live][session][start][solo]") {
   using rex::system::xam::detail::IsSoloHostSession;
